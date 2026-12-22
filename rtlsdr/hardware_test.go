@@ -90,24 +90,44 @@ func TestHardwareStream(t *testing.T) {
 	if os.Getenv("ERTD_GAIN") == "auto" {
 		gain = Gain{Auto: true}
 	}
-	if err := d.Configure(Config{FreqHz: 912600000, SampleRate: 2097152, Gain: gain}); err != nil {
+	// ERTD_RATE asks for another sample rate and ERTD_SECONDS for a longer
+	// run: the rate is taken from the first transfer to the last, so over
+	// ten seconds or more it shows samples lost at a rate the host or the
+	// dongle cannot keep up with.
+	want, secs := 2097152, 3
+	if v, err := strconv.Atoi(os.Getenv("ERTD_RATE")); err == nil && v > 0 {
+		want = v
+	}
+	if v, err := strconv.Atoi(os.Getenv("ERTD_SECONDS")); err == nil && v > 0 {
+		secs = v
+	}
+	if err := d.Configure(Config{FreqHz: 912600000, SampleRate: uint32(want), Gain: gain}); err != nil {
 		d.usb.Close()
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(secs)*time.Second)
 	defer cancel()
 	var n int
-	start := time.Now()
-	err = d.Receive(ctx, time.Second, func(b []byte) { n += len(b) })
-	secs := time.Since(start).Seconds()
+	var first, last time.Time
+	err = d.Receive(ctx, time.Second, func(b []byte) {
+		last = time.Now()
+		if first.IsZero() {
+			first = last
+			return // what came before the clock started
+		}
+		n += len(b)
+	})
 	d.usb.Close() // not d.Close: keep the registers as configured
 	if ctx.Err() == nil {
 		t.Fatalf("stream ended early: %v", err)
 	}
-	rate := float64(n) / 2 / secs
-	t.Logf("%.0f samples/s over %.1f s", rate, secs)
-	if rate < 2097152*0.97 || rate > 2097152*1.03 {
-		t.Errorf("sample rate %.0f, want 2097152", rate)
+	if n == 0 {
+		t.Fatal("nothing received")
+	}
+	rate := float64(n) / 2 / last.Sub(first).Seconds()
+	t.Logf("%.0f samples/s over %.1f s: %+.3f%% of the %d asked for", rate, last.Sub(first).Seconds(), 100*(rate/float64(want)-1), want)
+	if rate < float64(want)*0.97 || rate > float64(want)*1.03 {
+		t.Errorf("sample rate %.0f, want %d", rate, want)
 	}
 }
 
@@ -365,5 +385,42 @@ func TestHardwareSettle(t *testing.T) {
 		}
 		t.Logf("settle %8v + one %5d-byte transfer: strong %6.1f / %6.1f   quiet %6.1f / %6.1f   %5.1f ms a hop",
 			c.settle, c.transfer, lvl[0][0]/20, lvl[0][1]/20, lvl[1][0]/20, lvl[1][1]/20, secs/40*1000)
+	}
+}
+
+// TestHardwareSweepTwice ends a sweep and begins another on the same open
+// dongle, several times over, and says what each step returned: ending a
+// sweep must leave the dongle fit for the next.
+func TestHardwareSweepTwice(t *testing.T) {
+	needHardware(t)
+	d, err := Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.Configure(Config{FreqHz: 107e6, SampleRate: 2400000, Gain: Gain{TenthDB: 297}}); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%s, tuner %s", d.Product, d.TunerName())
+	s := Sweep{Freqs: []uint32{107e6, 89e6}, Samples: 8192}
+	for round := 1; round <= 4; round++ {
+		hops := 0
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := d.Sweep(ctx, 2*time.Second, s, func(Hop) {
+			if hops++; hops == 10 {
+				cancel()
+			}
+		})
+		cancel()
+		t.Logf("sweep %d: %d hops, returned %v", round, hops, err)
+		if hops < 10 {
+			t.Errorf("sweep %d ended after %d hops: %v", round, hops, err)
+			// Does the dongle come back by itself, or with being set up again?
+			for i := 0; i < 3; i++ {
+				time.Sleep(100 * time.Millisecond)
+				t.Logf("  SetFreq %d ms later: %v", 100*(i+1), d.SetFreq(107e6))
+			}
+			t.Logf("  Configure again: %v", d.Configure(Config{FreqHz: 107e6, SampleRate: 2400000, Gain: Gain{TenthDB: 297}}))
+		}
 	}
 }

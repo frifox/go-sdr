@@ -609,14 +609,21 @@ func (d *Device) Receive(ctx context.Context, stall time.Duration, fn func([]byt
 
 // receive is Receive with size-byte transfers, count of them queued.
 func (d *Device) receive(ctx context.Context, stall time.Duration, size, count int, fn func([]byte)) error {
-	// Flush the endpoint FIFO so the stream starts with fresh samples.
-	if err := d.writeReg(blockUSB, usbEPACtl, 0x1002, 2); err != nil {
+	// Flush the endpoint FIFO so the stream starts with fresh samples. This
+	// must not fall between the requests of a retune or a gain change made
+	// at the same moment (a sweep retunes as its stream starts): a request
+	// of another kind in the middle of a visit to the tuner made an RTL-SDR
+	// Blog V4 refuse the visit's next one.
+	d.mu.Lock()
+	err := d.writeReg(blockUSB, usbEPACtl, 0x1002, 2)
+	if err == nil {
+		err = d.writeReg(blockUSB, usbEPACtl, 0x0000, 2)
+	}
+	d.mu.Unlock()
+	if err != nil {
 		return fmt.Errorf("rtlsdr: start receive: %w", err)
 	}
-	if err := d.writeReg(blockUSB, usbEPACtl, 0x0000, 2); err != nil {
-		return fmt.Errorf("rtlsdr: start receive: %w", err)
-	}
-	err := d.usb.ReadStream(ctx, rxEndpoint, size, count, stall, fn)
+	err = d.usb.ReadStream(ctx, rxEndpoint, size, count, stall, fn)
 	if err == nil {
 		err = errors.New("rtlsdr: stream ended")
 	}

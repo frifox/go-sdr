@@ -179,21 +179,37 @@ func (d *Device) Sweep(ctx context.Context, stall time.Duration, s Sweep, fn fun
 	settle := int(float64(d.SampleRate()) * s.settle().Seconds())
 	h := newHopper(s.Samples, size+2*settle, fn)
 
+	// The dongle is only ever retuned while its stream is either not there
+	// or running steadily. A retune that overlapped a stream starting or
+	// stopping made an RTL-SDR Blog V4 on a Raspberry Pi 5 leave a request
+	// unanswered, and refuse the ones after it. So the first frequency is
+	// set before the stream starts, and no retune is begun once the sweep
+	// has been told to stop.
+	if err := d.SetFreq(s.Freqs[0]); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stream := make(chan error, 1)
 	go func() { stream <- d.receive(ctx, stall, size, transferCount, h.feed) }()
 
-	for i := 0; ; i = (i + 1) % len(s.Freqs) {
-		if err := d.SetFreq(s.Freqs[i]); err != nil {
-			cancel()
-			<-stream // the stream has stopped before this returns
-			return err
-		}
+	for i := 0; ; {
 		h.arm(s.Freqs[i])
 		select {
 		case <-h.done:
 		case err := <-stream:
+			return err
+		}
+		i = (i + 1) % len(s.Freqs)
+		if ctx.Err() != nil {
+			return <-stream // the stream is on its way out
+		}
+		if len(s.Freqs) == 1 {
+			continue // nowhere to go: the next capture follows on
+		}
+		if err := d.SetFreq(s.Freqs[i]); err != nil {
+			cancel()
+			<-stream // the stream has stopped before this returns
 			return err
 		}
 	}
