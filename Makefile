@@ -24,6 +24,6 @@ hwtest:
 	ERTD_HARDWARE=1 $(GOENV) $(GO) test -count=1 -v -run Hardware ./hackrf/
 
 hwtest-rtl:
-	ERTD_HARDWARE=1 ERTD_ROUNDS=11 $(GOENV) $(GO) test -count=1 -v -run 'HardwareStream|HardwareReopen|HardwareGain' ./rtlsdr/
+	ERTD_HARDWARE=1 ERTD_ROUNDS=11 $(GOENV) $(GO) test -count=1 -v -run 'HardwareStream|HardwareReopen|HardwareGain|HardwareSweep|HardwareTuneRange|HardwareSettle' ./rtlsdr/
 
 .PHONY: test hwtest hwtest-rtl

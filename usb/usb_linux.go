@@ -146,11 +146,13 @@ func List(vid uint16, pids ...uint16) ([]DeviceInfo, error) {
 		}
 		bus, _ := readSysfsUint(dir, "busnum", 10)
 		dev, _ := readSysfsUint(dir, "devnum", 10)
+		rel, _ := readSysfsUint(dir, "bcdDevice", 16)
 		out = append(out, DeviceInfo{
 			VendorID:  uint16(v),
 			ProductID: uint16(p),
 			Product:   readSysfs(dir, "product"),
 			Serial:    readSysfs(dir, "serial"),
+			Release:   uint16(rel),
 			Location:  fmt.Sprintf("bus %d addr %d (%s)", bus, dev, name),
 			Port:      name,
 			handle:    dir,

@@ -570,6 +570,24 @@ func (d *Device) Configure(c Config) error {
 	return nil
 }
 
+// SetFreq retunes to hz. It may be called while Receive is running: the
+// samples change over some milliseconds later, at no marked point in the
+// stream (Sweep deals with that).
+func (d *Device) SetFreq(hz uint32) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := d.setCenterFreq(hz); err != nil {
+		return fmt.Errorf("rtlsdr: set frequency: %w", err)
+	}
+	d.cfg.FreqHz = hz
+	return nil
+}
+
+// MinFreq returns the lowest frequency this dongle tunes to at its sample
+// rate: MinFreqBlogV4Hz for an RTL-SDR Blog V4, and for others what the
+// tuner's oscillator allows, 25.84 MHz at 2.4 Msps.
+func (d *Device) MinFreq() uint32 { return d.tuner.minFreq() }
+
 // SetGain changes the tuner gain. It may be called while Receive is running.
 func (d *Device) SetGain(g Gain) error {
 	d.mu.Lock()
@@ -586,6 +604,11 @@ func (d *Device) SetGain(g Gain) error {
 // for stall. The slice is only valid during the call. Receive always returns
 // a non-nil error.
 func (d *Device) Receive(ctx context.Context, stall time.Duration, fn func([]byte)) error {
+	return d.receive(ctx, stall, transferSize, transferCount, fn)
+}
+
+// receive is Receive with size-byte transfers, count of them queued.
+func (d *Device) receive(ctx context.Context, stall time.Duration, size, count int, fn func([]byte)) error {
 	// Flush the endpoint FIFO so the stream starts with fresh samples.
 	if err := d.writeReg(blockUSB, usbEPACtl, 0x1002, 2); err != nil {
 		return fmt.Errorf("rtlsdr: start receive: %w", err)
@@ -593,7 +616,7 @@ func (d *Device) Receive(ctx context.Context, stall time.Duration, fn func([]byt
 	if err := d.writeReg(blockUSB, usbEPACtl, 0x0000, 2); err != nil {
 		return fmt.Errorf("rtlsdr: start receive: %w", err)
 	}
-	err := d.usb.ReadStream(ctx, rxEndpoint, transferSize, transferCount, stall, fn)
+	err := d.usb.ReadStream(ctx, rxEndpoint, size, count, stall, fn)
 	if err == nil {
 		err = errors.New("rtlsdr: stream ended")
 	}

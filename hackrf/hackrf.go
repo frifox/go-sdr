@@ -47,12 +47,14 @@ const (
 	reqSetLNAGain          = 19
 	reqSetVGAGain          = 20
 	reqAntennaEnable       = 23
+	reqInitSweep           = 26
 	reqReset               = 30
 )
 
 const (
 	modeOff     = 0
 	modeReceive = 1
+	modeSweep   = 5
 )
 
 // basebandFilters are the MAX2837 baseband filter bandwidths, in Hz.
@@ -99,6 +101,9 @@ type Device struct {
 	Serial  string
 	BoardID uint8
 	Version string
+	// API is the firmware's USB API version, binary coded decimal (0x0107
+	// is 1.07); zero where the host does not tell.
+	API uint16
 }
 
 // List returns the attached HackRF devices.
@@ -136,7 +141,7 @@ func OpenProduct(serial, product string) (*Device, error) {
 		return nil, err
 	}
 	info := u.Info()
-	d := &Device{usb: u, Serial: info.Serial}
+	d := &Device{usb: u, Serial: info.Serial, API: info.Release}
 
 	var id [1]byte
 	if _, err := u.Control(reqIn, reqBoardIDRead, 0, 0, id[:], ctrlTimeout); err != nil {
@@ -189,11 +194,8 @@ func (d *Device) Configure(c Config) error {
 		return fmt.Errorf("hackrf: set baseband filter: %w", err)
 	}
 
-	var freq [8]byte
-	binary.LittleEndian.PutUint32(freq[0:], uint32(c.FreqHz/1e6))
-	binary.LittleEndian.PutUint32(freq[4:], uint32(c.FreqHz%1e6))
-	if err := d.out(reqSetFreq, 0, 0, freq[:]); err != nil {
-		return fmt.Errorf("hackrf: set frequency: %w", err)
+	if err := d.SetFreq(c.FreqHz); err != nil {
+		return err
 	}
 
 	if err := d.out(reqAmpEnable, b2u(c.Amp), 0, nil); err != nil {
@@ -206,6 +208,19 @@ func (d *Device) Configure(c Config) error {
 		return err
 	}
 	return d.setGain(reqSetVGAGain, c.VGAGain, 62, 2, "VGA")
+}
+
+// SetFreq tunes the radio to hz. It may be called while Receive is running;
+// the samples change over a millisecond or so later, at no marked point in
+// the stream.
+func (d *Device) SetFreq(hz uint64) error {
+	var freq [8]byte
+	binary.LittleEndian.PutUint32(freq[0:], uint32(hz/1e6))
+	binary.LittleEndian.PutUint32(freq[4:], uint32(hz%1e6))
+	if err := d.out(reqSetFreq, 0, 0, freq[:]); err != nil {
+		return fmt.Errorf("hackrf: set frequency: %w", err)
+	}
+	return nil
 }
 
 // SetGains changes the amplifier and gain stages. It may be called while

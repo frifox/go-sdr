@@ -318,6 +318,7 @@ func serviceInfo(svc uint32) (DeviceInfo, bool) {
 	var id uint64
 	ioRegistryEntryGetRegistryEntryID(svc, &id)
 	loc, _ := propInt(svc, "locationID")
+	rel, _ := propInt(svc, "bcdDevice")
 	serial := propString(svc, "USB Serial Number")
 	if serial == "" {
 		serial = propString(svc, "kUSBSerialNumberString")
@@ -327,6 +328,7 @@ func serviceInfo(svc uint32) (DeviceInfo, bool) {
 		ProductID: uint16(p),
 		Product:   propString(svc, "USB Product Name"),
 		Serial:    serial,
+		Release:   uint16(rel),
 		Location:  fmt.Sprintf("location 0x%08x", uint32(loc)),
 		handle:    strconv.FormatUint(id, 10),
 	}, true

@@ -39,6 +39,9 @@ type DeviceInfo struct {
 	ProductID uint16
 	Product   string // product name string, e.g. "HackRF One"
 	Serial    string
+	// Release is the device's release number (bcdDevice), binary coded
+	// decimal: 0x0107 is 1.07. Zero where the host does not tell.
+	Release uint16
 	// Location is a human readable bus position, stable while the device stays plugged in.
 	Location string
 	// Port is the hub port the device is plugged into, in the form PowerCycle

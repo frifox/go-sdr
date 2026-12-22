@@ -32,10 +32,28 @@ const (
 	vcoMaxKHz = 2 * vcoMinKHz
 
 	// MinFreqHz and MaxFreqHz bound the frequencies the tuner can be set to.
-	// This driver only carries the tuner's top band settings (tracking filter
-	// bypassed, highest RF mux), which is all the 900 MHz meters need.
-	MinFreqHz = 650_000_000
+	// The real lower end is a little higher and depends on the sample rate,
+	// through the intermediate frequency: the local oscillator stops at
+	// pllMinHz, which puts it at 25.84 MHz at 2.4 Msps. Device.MinFreq
+	// gives it for a configured device.
+	MinFreqHz = 24_000_000
 	MaxFreqHz = 1_766_000_000
+	// pllMinHz is the lowest frequency the local oscillator reaches: the
+	// VCO's lower end through the largest output divider, 64, as setPLL
+	// rounds it.
+	pllMinHz = 27_656_500
+	// MinFreqBlogV4Hz is the lower end of an RTL-SDR Blog V4, which reaches
+	// below the tuner's own range through its HF upconverter.
+	MinFreqBlogV4Hz = 500_000
+
+	// blogV4UpconvertHz is what the V4's upconverter adds to an HF signal,
+	// and the frequency below which its HF input is used.
+	blogV4UpconvertHz = 28_800_000
+	// blogV4UHFHz is where the V4 changes from its VHF to its UHF input.
+	blogV4UHFHz = 250_000_000
+	// r828dAirHz: ordinary R828D sticks use the air input above this and the
+	// cable 1 input below, where both have about the same noise floor.
+	r828dAirHz = 345_000_000
 )
 
 const (
@@ -295,16 +313,88 @@ func (t *r82xx) setSystem() error {
 	return s.err
 }
 
-// setMux selects the RF path for the top band.
-func (t *r82xx) setMux() error {
+// muxRange is the RF path for local oscillator frequencies from fromMHz up
+// to the next entry: the open-drain output, the RF mux and poly filter
+// (register 0x1a: low-pass or bypass, and the band), and the tracking
+// filter's band (register 0x1b).
+type muxRange struct {
+	fromMHz   uint32
+	openDrain uint8
+	rfMux     uint8
+	tfBand    uint8
+}
+
+// muxRanges is librtlsdr's table of frequency ranges.
+var muxRanges = [...]muxRange{
+	{0, 0x08, 0x02, 0xdf},
+	{50, 0x08, 0x02, 0xbe},
+	{55, 0x08, 0x02, 0x8b},
+	{60, 0x08, 0x02, 0x7b},
+	{65, 0x08, 0x02, 0x69},
+	{70, 0x08, 0x02, 0x58},
+	{75, 0x00, 0x02, 0x44},
+	{80, 0x00, 0x02, 0x44},
+	{90, 0x00, 0x02, 0x34},
+	{100, 0x00, 0x02, 0x34},
+	{110, 0x00, 0x02, 0x24},
+	{120, 0x00, 0x02, 0x24},
+	{140, 0x00, 0x02, 0x14},
+	{180, 0x00, 0x02, 0x13},
+	{220, 0x00, 0x02, 0x13},
+	{250, 0x00, 0x02, 0x11},
+	{280, 0x00, 0x02, 0x00},
+	{310, 0x00, 0x41, 0x00}, // tracking filter bypassed from here up
+	{450, 0x00, 0x41, 0x00},
+	{588, 0x00, 0x40, 0x00},
+	{650, 0x00, 0x40, 0x00},
+}
+
+// muxFor returns the RF path for a local oscillator at loHz.
+func muxFor(loHz uint32) muxRange {
+	mhz := loHz / 1000000
+	i := 0
+	for ; i < len(muxRanges)-1; i++ {
+		if mhz < muxRanges[i+1].fromMHz {
+			break
+		}
+	}
+	return muxRanges[i]
+}
+
+// setMux selects the RF path for a local oscillator at loHz.
+func (t *r82xx) setMux(loHz uint32) error {
+	r := muxFor(loHz)
 	s := &steps{t: t}
-	s.mask(0x17, 0x00, 0x08) // open drain
-	s.mask(0x1a, 0x40, 0xc3) // RF mux: tracking filter bypassed, highest band
-	s.reg(0x1b, 0x00)        // tracking filter band
-	s.mask(0x10, 0x00, 0x0b) // crystal capacitors and drive
+	s.mask(0x17, r.openDrain, 0x08)
+	s.mask(0x1a, r.rfMux, 0xc3)
+	s.reg(0x1b, r.tfBand)
+	// The crystal's load capacitors, which the table also lists per range,
+	// are at 0 pF with high drive in every range, as librtlsdr leaves them.
+	s.mask(0x10, 0x00, 0x0b)
 	s.mask(0x08, 0x00, 0x3f) // image gain
 	s.mask(0x09, 0x00, 0x3f) // image phase
 	return s.err
+}
+
+// blogV4Band is the input of an RTL-SDR Blog V4 that hz comes in on.
+func blogV4Band(hz uint32) int {
+	switch {
+	case hz <= blogV4UpconvertHz:
+		return bandHF
+	case hz < blogV4UHFHz:
+		return bandVHF
+	}
+	return bandUHF
+}
+
+// blogV4Notch is the open-drain output for hz on an RTL-SDR Blog V4, where
+// it switches the notch filters (AM broadcast, FM broadcast, DAB): off
+// (0x00) when tuned inside one of the notched bands, on (0x08) outside them.
+func blogV4Notch(hz uint32) uint8 {
+	if hz <= 2_200_000 || (hz >= 85_000_000 && hz <= 112_000_000) || (hz >= 172_000_000 && hz <= 242_000_000) {
+		return 0x00
+	}
+	return 0x08
 }
 
 // setPLL tunes the local oscillator to hz.
@@ -396,14 +486,32 @@ func (t *r82xx) setPLL(hz uint32) error {
 	return t.writeMask(0x1a, 0x08, 0x08) // PLL autotune 8 kHz
 }
 
-// setFreq tunes the tuner so that hz lands on the IF.
-func (t *r82xx) setFreq(hz uint32) error {
-	if hz < MinFreqHz || hz > MaxFreqHz {
-		return fmt.Errorf("%.3f MHz is outside the %d-%d MHz this driver supports",
-			float64(hz)/1e6, MinFreqHz/1000000, MaxFreqHz/1000000)
+// minFreq is the lowest frequency this device can be asked for, at the
+// intermediate frequency in use.
+func (t *r82xx) minFreq() uint32 {
+	if t.blogV4 {
+		return MinFreqBlogV4Hz
 	}
-	lo := hz + t.ifHz
-	if err := t.setMux(); err != nil {
+	if t.ifHz < pllMinHz-MinFreqHz {
+		return pllMinHz - t.ifHz
+	}
+	return MinFreqHz
+}
+
+// setFreq tunes the tuner so that hz lands on the IF. The sequence, with
+// its handling of the RTL-SDR Blog V4's inputs, is librtlsdr's.
+func (t *r82xx) setFreq(hz uint32) error {
+	if min := t.minFreq(); hz < min || hz > MaxFreqHz {
+		return fmt.Errorf("%.3f MHz is outside the %.1f-%d MHz this device tunes to",
+			float64(hz)/1e6, float64(min)/1e6, MaxFreqHz/1000000)
+	}
+	// A V4 shifts HF up by 28.8 MHz ahead of the tuner.
+	tune := hz
+	if t.blogV4 && hz < blogV4UpconvertHz {
+		tune += blogV4UpconvertHz
+	}
+	lo := tune + t.ifHz
+	if err := t.setMux(lo); err != nil {
 		return err
 	}
 	if err := t.setPLL(lo); err != nil {
@@ -415,23 +523,46 @@ func (t *r82xx) setFreq(hz uint32) error {
 	s := &steps{t: t}
 	switch {
 	case t.blogV4:
-		// Above the notch bands the V4's notch filters stay on.
-		s.mask(0x17, 0x08, 0x08)
-		if t.band != bandUHF {
-			t.band = bandUHF
-			s.mask(0x06, 0x00, 0x08) // cable 2 (HF) input off
-			s.mask(0x05, 0x00, 0x40) // cable 1 (VHF) input off
-			s.mask(0x05, 0x00, 0x20) // air (UHF) input on
+		s.mask(0x17, blogV4Notch(hz), 0x08)
+		band := blogV4Band(hz)
+		if band == bandHF {
+			// The upconverter's path gains nothing from the tracking
+			// filter, which setMux has just set again: bypass it.
+			s.mask(0x1a, 0x40, 0xc3)
+			s.reg(0x1b, 0x00)
+		}
+		if band != t.band {
+			var cable2, cable1, air uint8 = 0x00, 0x00, 0x20
+			switch band {
+			case bandHF:
+				cable2 = 0x08
+			case bandVHF:
+				cable1 = 0x40
+			case bandUHF:
+				air = 0x00
+			}
+			s.mask(0x06, cable2, 0x08) // cable 2 (HF) input
 			if s.err == nil {
-				// GPIO 5 switches the HF upconverter off on newer batches.
-				s.err = t.dev.setGPIO(5, true)
+				// GPIO 5 switches the HF upconverter on newer batches.
+				s.err = t.dev.setGPIO(5, band != bandHF)
+			}
+			s.mask(0x05, cable1, 0x40) // cable 1 (VHF) input
+			s.mask(0x05, air, 0x20)    // air (UHF) input
+			t.band = band
+			if s.err != nil {
+				t.band = bandNone // switch again on the next tuning
 			}
 		}
 	case t.chip == chipR828D:
-		// Ordinary R828D sticks use the air input above 345 MHz.
-		if t.input != 0x00 {
-			t.input = 0x00
-			s.mask(0x05, 0x00, 0x60)
+		var in uint8 = 0x60 // cable 1
+		if hz > r828dAirHz {
+			in = 0x00 // air
+		}
+		if in != t.input {
+			s.mask(0x05, in, 0x60)
+			if s.err == nil {
+				t.input = in
+			}
 		}
 	}
 	return s.err
