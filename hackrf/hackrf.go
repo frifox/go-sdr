@@ -93,6 +93,10 @@ type Config struct {
 	VGAGain          int  // baseband gain, 0..62 dB in 2 dB steps
 	Amp              bool // +14 dB front-end amplifier
 	BiasTee          bool // antenna port power
+	// Extended asks a HackRF Pro for its extended precision: 12-bit samples,
+	// each in 16 bits (see Device.SampleBytes), at ExtendedMinRate to
+	// ExtendedMaxRate. Other devices refuse it.
+	Extended bool
 }
 
 // Device is an open HackRF.
@@ -104,6 +108,11 @@ type Device struct {
 	// API is the firmware's USB API version, binary coded decimal (0x0107
 	// is 1.07); zero where the host does not tell.
 	API uint16
+
+	// For a HackRF Pro: the gateware loaded, as far as this program knows,
+	// and the standard gateware's registers from before it was replaced.
+	gateware Gateware
+	saved    [fpgaRegsSave + 1]uint8
 }
 
 // List returns the attached HackRF devices.
@@ -171,9 +180,22 @@ func (d *Device) out(request uint8, value, index uint16, data []byte) error {
 
 // Configure applies the receive settings. The device must not be streaming.
 func (d *Device) Configure(c Config) error {
+	if c.Extended {
+		if err := d.checkExtended(c); err != nil {
+			return err
+		}
+	}
 	// Make sure a previous (possibly crashed) session is not still streaming.
 	if err := d.out(reqSetTransceiverMode, modeOff, 0, nil); err != nil {
 		return fmt.Errorf("hackrf: transceiver off: %w", err)
+	}
+	// The radio is set up with the standard gateware loaded, which is the
+	// one the firmware knows how to set up; extended precision takes over
+	// its settings at the end.
+	if d.gateware != GatewareStandard {
+		if err := d.switchGateware(GatewareStandard); err != nil {
+			return err
+		}
 	}
 
 	var rate [8]byte
@@ -207,7 +229,13 @@ func (d *Device) Configure(c Config) error {
 	if err := d.setGain(reqSetLNAGain, c.LNAGain, 40, 8, "LNA"); err != nil {
 		return err
 	}
-	return d.setGain(reqSetVGAGain, c.VGAGain, 62, 2, "VGA")
+	if err := d.setGain(reqSetVGAGain, c.VGAGain, 62, 2, "VGA"); err != nil {
+		return err
+	}
+	if c.Extended {
+		return d.switchGateware(GatewareExtendedRX)
+	}
+	return nil
 }
 
 // SetFreq tunes the radio to hz. It may be called while Receive is running;
@@ -288,5 +316,10 @@ func (d *Device) Reboot() error {
 	return nil
 }
 
-// Close releases the device.
-func (d *Device) Close() error { return d.usb.Close() }
+// Close releases the device, a HackRF Pro in the gateware it started with.
+func (d *Device) Close() error {
+	if d.gateware != GatewareStandard {
+		d.switchGateware(GatewareStandard) // best effort: the device may be gone
+	}
+	return d.usb.Close()
+}

@@ -418,3 +418,64 @@ func TestHardwareSweepTogether(t *testing.T) {
 		}
 	}
 }
+
+// TestHardwareExtended puts a HackRF Pro in extended precision, checks that
+// what it streams has the rate and the form this driver assumes (four bytes
+// a sample, 12 bits used in each 16), and puts it back. ERTD_SERIAL picks
+// the Pro among several HackRFs.
+func TestHardwareExtended(t *testing.T) {
+	d := hardware(t)
+	if !d.IsPro() {
+		t.Skipf("this is a %s; extended precision is a HackRF Pro's", d.BoardName())
+	}
+	t.Logf("%s, firmware %s, USB API %x.%02x", d.BoardName(), d.Version, d.API>>8, d.API&0xff)
+	for _, rate := range []uint32{2_000_000, 1_000_000} {
+		if err := d.Configure(Config{FreqHz: 100e6, SampleRate: rate, LNAGain: 16, VGAGain: 20, Extended: true}); err != nil {
+			t.Fatal(err)
+		}
+		var regs [4]uint8
+		for r := uint8(1); r <= 3; r++ {
+			regs[r], _ = d.FPGARegister(r)
+		}
+		var bytes, beyond int
+		var sum float64
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		began := time.Now()
+		err := d.Receive(ctx, 2*time.Second, func(b []byte) {
+			bytes += len(b)
+			for i := 0; i+1 < len(b); i += 2 {
+				v := int16(uint16(b[i]) | uint16(b[i+1])<<8)
+				if v > ExtendedFullScale || v < -ExtendedFullScale-1 {
+					beyond++
+				}
+				sum += float64(v) * float64(v)
+			}
+		})
+		secs := time.Since(began).Seconds()
+		cancel()
+		if bytes == 0 {
+			t.Fatalf("%d sps: nothing received: %v", rate, err)
+		}
+		got := float64(bytes) / 4 / secs
+		t.Logf("%.2f Msps asked: %.3f Msps of four-byte samples, reduced by %d, registers %v, level %.1f dBFS, %d values beyond 12 bits",
+			float64(rate)/1e6, got/1e6, 1<<(regs[2]&7), regs[1:], 10*math.Log10(sum/float64(bytes/2)/(2048*2048)+1e-12), beyond)
+		if got < float64(rate)*0.97 || got > float64(rate)*1.03 {
+			t.Errorf("%d sps asked, %.0f received: the samples are not four bytes each, or the reduction is not what was set", rate, got)
+		}
+		if beyond > 0 {
+			t.Errorf("%d of %d values do not fit 12 bits: the samples are not laid out as assumed", beyond, bytes/2)
+		}
+	}
+	// And back to 8 bits.
+	if err := d.Configure(testConfig); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	var bytes int
+	began := time.Now()
+	d.Receive(ctx, time.Second, func(b []byte) { bytes += len(b) })
+	if got := float64(bytes) / 2 / time.Since(began).Seconds(); got < float64(testConfig.SampleRate)*0.97 || got > float64(testConfig.SampleRate)*1.03 {
+		t.Errorf("back in the standard gateware: %.0f samples/s, want %d", got, testConfig.SampleRate)
+	}
+}

@@ -246,6 +246,9 @@ func (d *Device) Sweep(ctx context.Context, stall time.Duration, s Sweep, fn fun
 	if err := s.check(); err != nil {
 		return err
 	}
+	if d.gateware != GatewareStandard {
+		return errors.New("hackrf: sweeping needs the standard gateware; configure without Extended")
+	}
 	if d.API != 0 && d.API < sweepAPI {
 		return fmt.Errorf("hackrf: firmware %s (USB API %x.%02x) is too old to sweep; %x.%02x is needed",
 			d.Version, d.API>>8, d.API&0xff, sweepAPI>>8, sweepAPI&0xff)
