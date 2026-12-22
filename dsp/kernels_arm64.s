@@ -1,8 +1,8 @@
-//go:build arm64 && !(goexperiment.simd && ((darwin && !asmkernels) || simdkernels))
+//go:build arm64
 
 #include "textflag.h"
 
-// The vector kernels in assembly (NEON); kernels_asm.go says when they are
+// The vector kernels in assembly (NEON); kernels.go says when they are
 // used. Vector float add, subtract and multiply and the int-to-float
 // conversions are given as encodings, as the assembler had no mnemonics for
 // them before Go 1.27. Operands are (m, n, d) register numbers: d = n op m.

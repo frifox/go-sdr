@@ -1,9 +1,13 @@
 package dsp
 
-// Kernels names the inner loops this build decodes with: "assembly" or
-// "Go SIMD" on a 64-bit ARM processor (see kernels_asm.go for which), and
-// "plain" elsewhere.
-func Kernels() string { return kernels }
+// Kernels names the form of the inner loops in use: "assembly", "Go SIMD"
+// (with "(AVX2)" on x64) or "plain". kernels.go says how it is chosen.
+func Kernels() string {
+	if !haveVector || noVector {
+		return "plain"
+	}
+	return kernels
+}
 
 // UseVector switches the vector kernels on or off for filter banks made
 // from now on and for the demodulator helpers, and returns the previous

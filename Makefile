@@ -1,15 +1,15 @@
 # Everything builds with cgo disabled, so cross-compiling needs no toolchain.
 #
-# On 64-bit ARM the dsp package's inner loops are vector kernels, of which
-# there are two sets: in assembly, used on Linux, and in Go's SIMD package,
-# used on macOS. The SIMD package is experimental in Go 1.27 and only exists
-# when GOEXPERIMENT=simd is set; a build without it uses the assembly
-# everywhere. The installed go command may be older than 1.27 (it fetches the
-# toolchain go.mod names), but an older one fails when handed that setting,
-# so the toolchain's own go command is what gets it.
+# The dsp package's inner loops are vector kernels: in assembly on 64-bit
+# ARM, and in Go's SIMD package on 64-bit ARM and x64. A build holds both
+# where it can and picks the faster for its processor as it starts (see
+# dsp/kernels.go). The SIMD package is experimental in Go 1.27 and only
+# exists when GOEXPERIMENT=simd is set; a build without it has the assembly
+# on ARM and plain loops on x64.
 GO := $(shell go env GOROOT)/bin/go
 GOENV := CGO_ENABLED=0 GOTOOLCHAIN=local GOEXPERIMENT=simd
-# The set of kernels a build on this machine does not use by default.
+# The set of kernels a build on this machine does not use by default: these
+# build tags make it the default, so that the tests run on it too.
 OTHER_KERNELS := $(if $(filter Darwin,$(shell uname -s)),asmkernels,simdkernels)
 
 # The last line runs the dsp tests again on the other set of kernels (which

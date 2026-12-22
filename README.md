@@ -10,9 +10,9 @@ The code was written for ertd, a utility-meter receiver, and moved here on
 | Package | What it is |
 |---|---|
 | `usb` | A minimal USB host layer: device discovery, control transfers, a queued bulk-IN stream with stall detection, and hub port power. Raw usbfs on Linux; IOKit through [purego](https://github.com/ebitengine/purego) on macOS |
-| `hackrf` | HackRF One (and Pro) as a receiver, speaking the firmware's vendor protocol directly: streaming, and the firmware's sweep mode; switches a PortaPack (Mayhem) into HackRF mode |
+| `hackrf` | HackRF One and Pro as a receiver, speaking the firmware's vendor protocol directly: streaming, the firmware's sweep mode, and a Pro's extended precision; switches a PortaPack (Mayhem) into HackRF mode |
 | `rtlsdr` | RTL2832U dongles with an R820T, R820T2 or R828D tuner, including the RTL-SDR Blog V4: streaming, retuning, and sweeping by hopping; a test-counter mode that counts bytes lost on the bus |
-| `dsp` | A 2x-oversampled polyphase filter bank that reports the power in each channel, and the vector kernels under it (sample conversion, FFT, power, and the chip and bit-slicing kernels of ertd's demodulator) |
+| `dsp` | A 2x-oversampled polyphase filter bank that reports the power in each channel, as a stream (`Process`) or one capture at a time (`BlockPower`, for sweeps), from samples at its own rate or at a lower one that it brings up first (`Resample`), and the vector kernels under it (sample conversion, FFT, power, and the chip and bit-slicing kernels of ertd's demodulator) |
 
 ```go
 import (
@@ -68,23 +68,74 @@ err = r.Sweep(ctx, 2*time.Second, s, func(h rtlsdr.Hop) { /* h.IQ is centred on 
 Use a fixed gain for both: with the tuner's own AGC the levels of two hops
 cannot be compared.
 
+## A HackRF Pro's extended precision
+
+A HackRF Pro has an FPGA, and what is loaded into it decides the form of the
+samples. `Config.Extended` asks for its extended-precision gateware: 12-bit
+samples, each in 16 bits, at 0.2 to 2.5 Msps (it reduces the converter's
+rate by 16 or 32).
+
+```go
+err = h.Configure(hackrf.Config{FreqHz: 100_000_000, SampleRate: 2_000_000, LNAGain: 16, VGAGain: 20, Extended: true})
+err = h.Receive(ctx, 2*time.Second, func(iq []byte) {
+	// h.SampleBytes() is 4: int16 I then int16 Q, little-endian,
+	// within +-hackrf.ExtendedFullScale.
+})
+```
+
+Configuring without `Extended`, or closing the device, puts the standard
+gateware back. Sweeping needs the standard gateware.
+
+This follows the firmware and gateware sources and has not run on a HackRF
+Pro. Two things in it are read from those sources, not from documentation,
+and are what `TestHardwareExtended` checks first: that a sample is four
+bytes, I before Q, and that a gateware just loaded needs the settings of the
+one before it written to it again, because the firmware does not write a
+value it believes is already there.
+
 ## Building
 
 `make test` runs `go vet` and the tests. Go 1.27 is needed.
 
-On 64-bit ARM the `dsp` kernels come in two sets that compute the same thing:
-assembly (`dsp/kernels_arm64.s`), and Go's experimental SIMD package
-(`dsp/kernels_simd.go`), which only exists when `GOEXPERIMENT=simd` is set.
-macOS builds with that setting use the SIMD package; everything else on ARM
-uses the assembly; other processors use plain loops. The build tags
-`simdkernels` and `asmkernels` force one set or the other, and
-`dsp.Kernels()` says which a binary has.
+The `dsp` kernels exist in three forms that compute the same thing:
+
+| Kernels | Processor | Needs |
+|---|---|---|
+| assembly, `dsp/kernels_arm64.s` | 64-bit ARM (NEON) | nothing |
+| Go's SIMD package, `dsp/kernels_simd*.go` | 64-bit ARM (NEON) and x64 (AVX2 and FMA) | Go 1.27 built with `GOEXPERIMENT=simd` |
+| plain loops | any | nothing |
+
+A build holds every form its processor can run, and picks one as the
+program starts: the fastest as measured, unless told otherwise.
+
+| Processor | Default | A HackRF sweep block, 39 kHz a channel |
+|---|---|---|
+| Apple (macOS, or Linux on one) | SIMD package | 15 us, against 18 with the assembly and 43 plain (M5) |
+| Raspberry Pi 5 (Cortex-A76) and other 64-bit ARM | assembly | 63 us, against 75 with the SIMD package |
+| Raspberry Pi 4 (Cortex-A72) | assembly | 231 us, against 285 |
+| x64 with AVX2 and FMA | SIMD package | not measured on real hardware; plain loops without the instructions |
+
+To pick another:
+
+- `GOSDR_KERNELS=assembly`, `simd` or `plain` in the environment, for one
+  run of any program built on this module (a form the build does not have
+  for the processor is passed over, and the default runs);
+- `dsp.UseKernels("assembly")` from the program itself, at any time
+  (`dsp.KernelSets()` lists what there is, `dsp.Kernels()` says what is in
+  use);
+- the build tags `asmkernels` and `simdkernels`, to make one the default
+  of a build.
+
+Go's SIMD package is experimental in Go 1.27 and only exists when
+`GOEXPERIMENT=simd` is set: a build without it has the assembly on ARM and
+plain loops on x64. `go test ./dsp -bench KernelSets` times the forms
+against each other on the machine it runs on.
 
 ## Tests
 
 ```bash
 make test        # filter bank and resampler, device lookup, gain notation
-make hwtest      # with HackRFs attached: stream rate, stall detection, busy device, sweeps
+make hwtest      # with HackRFs attached: stream rate, stall detection, busy device, sweeps, a Pro's extended precision
 make hwtest-rtl  # with an RTL-SDR attached: stream rate, 77 gain changes, repeated open/configure/close, sweeps
 ```
 

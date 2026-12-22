@@ -1,4 +1,4 @@
-//go:build goexperiment.simd && arm64 && ((darwin && !asmkernels) || simdkernels)
+//go:build goexperiment.simd && (arm64 || amd64)
 
 package dsp
 
@@ -8,18 +8,26 @@ import (
 )
 
 // The vector kernels written with Go's SIMD package (experimental in Go
-// 1.27: build with GOEXPERIMENT=simd, as the Makefile does). Four float32
-// lanes per vector, which on 64-bit ARM is NEON and always there. A macOS
-// build uses these; a Linux build uses the same kernels in assembly, which
-// were faster on a Raspberry Pi 4 (see kernels_asm.go).
+// 1.27: build with GOEXPERIMENT=simd, as the Makefile does), for 64-bit ARM
+// and for x64. This file holds what the two share: kernels in vectors of
+// four float32, which are NEON on ARM and the 128-bit forms of AVX on x64.
+// What differs between them (whether the processor has the instructions,
+// and the kernels that gain from x64's wider vectors) is in
+// kernels_simd_arm64.go and kernels_simd_amd64.go.
 //
 // Every kernel checks the lengths of its slices once and then loads and
 // stores through ld and st, which do not check again: with a check on each
 // access the filter bank ran a quarter slower.
-const (
-	haveVector = true
-	kernels    = "Go SIMD"
-)
+
+// simdSet is this file's kernels as a set, under the name the processor's
+// own file gives them.
+func simdSet(name string) kernelSet {
+	return kernelSet{
+		id: "simd", name: name,
+		polyphase: polyphaseSimd, transpose: transposeSimd, r2first: r2firstSimd, r2: r2Simd, r3: r3Simd,
+		power: powerSimd, convert: convertSimd, chipDiff: chipDiffSimd, slice: sliceSimd, resample: resampleSimd,
+	}
+}
 
 type (
 	f32x4 = archsimd.Float32x4
@@ -36,13 +44,12 @@ func st(v f32x4, p *float32, i int) {
 	v.StoreArray((*[4]float32)(unsafe.Add(unsafe.Pointer(p), i*4)))
 }
 
-// polyphaseVec is the filter of one frame: for i < m, accRe[i] is the sum
-// over s < p of taps[s*m+i] * xr[s*m+i], and accIm the same with xi. m is a
-// multiple of 4.
-func polyphaseVec(accRe, accIm, taps, xr, xi []float32, m, p int) {
-	_, _, _, _, _ = accRe[m-1], accIm[m-1], taps[m*p-1], xr[m*p-1], xi[m*p-1]
-	ar, ai, t, r, i := &accRe[0], &accIm[0], &taps[0], &xr[0], &xi[0]
-	for c := 0; c < m; c += 4 {
+// polyphase4 is the filter of one frame, from column `from` on: for
+// from <= i < m, accRe[i] is the sum over s < p of taps[s*m+i] * xr[s*m+i],
+// and accIm the same with xi. m - from is a multiple of 4. The caller has
+// checked the slices' lengths.
+func polyphase4(ar, ai, t, r, i *float32, from, m, p int) {
+	for c := from; c < m; c += 4 {
 		var sr, si f32x4
 		for o := c; o < m*p; o += m {
 			w := ld(t, o)
@@ -54,10 +61,10 @@ func polyphaseVec(accRe, accIm, taps, xr, xi []float32, m, p int) {
 	}
 }
 
-// transposeVec turns four frames into lanes. src holds four rows of m
+// transposeSimd turns four frames into lanes. src holds four rows of m
 // values; column i of them becomes the vector at dst[off[i]], which puts
 // the columns in the FFT's input order on the way. m is a multiple of 4.
-func transposeVec(src, dst []float32, off []uint32, m int) {
+func transposeSimd(src, dst []float32, off []uint32, m int) {
 	_, _, _ = src[4*m-1], dst[4*m-1], off[m-1]
 	s, d := &src[0], &dst[0]
 	for c := 0; c < m; c += 4 {
@@ -75,8 +82,8 @@ func transposeVec(src, dst []float32, off []uint32, m int) {
 // The FFT stages work on elements that are vectors of four lanes, one frame
 // per lane: element k of re is re[4k:4k+4].
 
-// r2firstVec is the first stage: neighbours a, b become a+b, a-b.
-func r2firstVec(re, im []float32, pairs int) {
+// r2firstSimd is the first stage: neighbours a, b become a+b, a-b.
+func r2firstSimd(re, im []float32, pairs int) {
 	_, _ = re[8*pairs-1], im[8*pairs-1]
 	r, i := &re[0], &im[0]
 	for k := 0; k < 8*pairs; k += 8 {
@@ -89,10 +96,10 @@ func r2firstVec(re, im []float32, pairs int) {
 	}
 }
 
-// r2Vec is a radix-2 stage: blocks of prev elements pair up. tw holds, for
+// r2Simd is a radix-2 stage: blocks of prev elements pair up. tw holds, for
 // each k below prev, the twiddle's real part four times and then its
 // imaginary part four times.
-func r2Vec(re, im, tw []float32, prev, blocks int) {
+func r2Simd(re, im, tw []float32, prev, blocks int) {
 	n := 8 * prev * blocks
 	_, _, _ = re[n-1], im[n-1], tw[8*prev-1]
 	r, i, w := &re[0], &im[0], &tw[0]
@@ -112,10 +119,10 @@ func r2Vec(re, im, tw []float32, prev, blocks int) {
 	}
 }
 
-// r3Vec is a radix-3 stage: blocks of prev elements combine in threes. tw
+// r3Simd is a radix-3 stage: blocks of prev elements combine in threes. tw
 // holds, for each k below prev, four copies each of w1's real and imaginary
 // part and then of w2's.
-func r3Vec(re, im, tw []float32, prev, blocks int) {
+func r3Simd(re, im, tw []float32, prev, blocks int) {
 	n := 12 * prev * blocks
 	_, _, _ = re[n-1], im[n-1], tw[16*prev-1]
 	r, i, w := &re[0], &im[0], &tw[0]
@@ -148,9 +155,9 @@ func r3Vec(re, im, tw []float32, prev, blocks int) {
 	}
 }
 
-// powerVec stores, for each of the m channels, re^2 + im^2 of its four
+// powerSimd stores, for each of the m channels, re^2 + im^2 of its four
 // lanes (four frames in a row) at rows[ch][off:off+4].
-func powerVec(re, im []float32, rows []*float32, off, m int) {
+func powerSimd(re, im []float32, rows []*float32, off, m int) {
 	_, _, _ = re[4*m-1], im[4*m-1], rows[m-1]
 	r, i := &re[0], &im[0]
 	for ch := 0; ch < m; ch++ {
@@ -159,44 +166,9 @@ func powerVec(re, im []float32, rows []*float32, off, m int) {
 	}
 }
 
-// convertVec splits n interleaved signed 8-bit I/Q samples (a multiple of
-// 16) into float32 re and im with the offsets dcRe and dcIm subtracted, and
-// returns the sums of the raw I and of the raw Q values. The sums are kept
-// in float32 lanes, which is exact as long as n is at most 2^15.
-func convertVec(iq []byte, re, im []float32, n int, dcRe, dcIm float32) (sumRe, sumIm float32) {
-	_, _, _ = iq[2*n-1], re[n-1], im[n-1]
-	p, r, i := unsafe.Pointer(&iq[0]), &re[0], &im[0]
-	offRe, offIm := archsimd.BroadcastFloat32x4(dcRe), archsimd.BroadcastFloat32x4(dcIm)
-	var accRe, accIm f32x4
-	// widen turns sixteen bytes into four vectors of four floats.
-	widen := func(b archsimd.Int8x16) (f32x4, f32x4, f32x4, f32x4) {
-		lo, hi := b.ExtendLo8ToInt16(), b.HiToLo().ExtendLo8ToInt16()
-		return lo.ExtendLo4ToInt32().ConvertToFloat32(), lo.HiToLo().ExtendLo4ToInt32().ConvertToFloat32(),
-			hi.ExtendLo4ToInt32().ConvertToFloat32(), hi.HiToLo().ExtendLo4ToInt32().ConvertToFloat32()
-	}
-	for k := 0; k < n; k += 16 {
-		a := archsimd.LoadInt8x16Array((*[16]int8)(unsafe.Add(p, 2*k)))
-		b := archsimd.LoadInt8x16Array((*[16]int8)(unsafe.Add(p, 2*k+16)))
-		v0, v1, v2, v3 := widen(a.ConcatEven(b)) // the sixteen I values
-		accRe = accRe.Add(v0.Add(v1).Add(v2.Add(v3)))
-		st(v0.Sub(offRe), r, k)
-		st(v1.Sub(offRe), r, k+4)
-		st(v2.Sub(offRe), r, k+8)
-		st(v3.Sub(offRe), r, k+12)
-		v0, v1, v2, v3 = widen(a.ConcatOdd(b)) // the sixteen Q values
-		accIm = accIm.Add(v0.Add(v1).Add(v2.Add(v3)))
-		st(v0.Sub(offIm), i, k)
-		st(v1.Sub(offIm), i, k+4)
-		st(v2.Sub(offIm), i, k+8)
-		st(v3.Sub(offIm), i, k+12)
-	}
-	sum := func(v f32x4) float32 { return v.GetElem(0) + v.GetElem(1) + v.GetElem(2) + v.GetElem(3) }
-	return sum(accRe), sum(accIm)
-}
-
-// chipDiffVec is ChipDiff for n values (a multiple of 4), adding in the
+// chipDiffSimd is ChipDiff for n values (a multiple of 4), adding in the
 // same order as the plain code so that both give the same bits.
-func chipDiffVec(x []float32, off int, f, e []float32, n, spc int) {
+func chipDiffSimd(x []float32, off int, f, e []float32, n, spc int) {
 	_, _, _, _ = x[off-2*spc+1], x[off+n-1], f[n-1], e[n-1]
 	p, pf, pe := &x[0], &f[0], &e[0]
 	if spc == 4 {
@@ -223,9 +195,9 @@ func chipDiffVec(x []float32, off int, f, e []float32, n, spc int) {
 	}
 }
 
-// sliceVec is SliceGroups for registers in whole vectors (len(sr) a
+// sliceSimd is SliceGroups for registers in whole vectors (len(sr) a
 // multiple of 4).
-func sliceVec(f []float32, sr []uint32, groups int, pat *Patterns) (done int, hit bool) {
+func sliceSimd(f []float32, sr []uint32, groups int, pat *Patterns) (done int, hit bool) {
 	n := len(sr)
 	_ = f[groups*n-1]
 	pf, ps := &f[0], unsafe.Pointer(&sr[0])
@@ -250,9 +222,9 @@ func sliceVec(f []float32, sr []uint32, groups int, pat *Patterns) (done int, hi
 	return groups, false
 }
 
-// resampleVec is resamplePlain with the filter applied four taps at a time;
+// resampleSimd is resamplePlain with the filter applied four taps at a time;
 // t is a multiple of 4.
-func resampleVec(dstRe, dstIm, xr, xi, taps []float32, n, p, l, m, t, count int) (int, int) {
+func resampleSimd(dstRe, dstIm, xr, xi, taps []float32, n, p, l, m, t, count int) (int, int) {
 	last := n + (p+(count-1)*m)/l // where the last output's window starts
 	_, _, _, _, _ = dstRe[count-1], dstIm[count-1], xr[last+t-1], xi[last+t-1], taps[l*t-1]
 	pr, pi, pt := &xr[0], &xi[0], &taps[0]

@@ -58,6 +58,10 @@ type Channelizer struct {
 	twIm    []float32
 	workers int
 	scratch []*fftScratch
+
+	// For BlockPower: the sum of each channel's power, and the power of
+	// four frames at a time as the vector kernels leave it.
+	blockAcc, blockPw []float32
 }
 
 // noVector turns the vector kernels off (for comparing against them).
@@ -405,10 +409,8 @@ func (c *Channelizer) convert(iq []byte, re, im []float32) {
 
 // run computes frames [lo, hi).
 func (c *Channelizer) run(s *fftScratch, lo, hi int, out [][]float32) {
-	m, p := c.M, c.P
-	accRe, accIm := s.accRe[:m], s.accIm[:m]
+	m := c.M
 	fr, fi := s.re[:m], s.im[:m]
-	bitrev := c.bitrev[:m]
 	if c.flat != nil && hi-lo >= 4 {
 		for ch := range s.rows {
 			s.rows[ch] = &out[ch][:hi][0]
@@ -418,41 +420,49 @@ func (c *Channelizer) run(s *fftScratch, lo, hi int, out [][]float32) {
 		}
 	}
 	for f := lo; f < hi; f++ {
-		// The frame's window spans input [f*Hop, f*Hop + M*P); the newest M
-		// samples pair with taps[0], the oldest with taps[P-1].
-		start := f * c.Hop
-		if c.flat != nil {
-			polyphaseVec(accRe, accIm, c.flat, c.re[start:], c.im[start:], m, p)
-		} else {
-			off := start + (p-1)*m
-			xr, xi := c.re[off:off+m], c.im[off:off+m]
-			t := c.taps[0][:m]
-			for i := range accRe {
-				accRe[i] = t[i] * xr[i]
-				accIm[i] = t[i] * xi[i]
-			}
+		// The frame's window spans input [f*Hop, f*Hop + M*P).
+		c.frame(s, c.re, c.im, f*c.Hop)
+		for ch := range fr {
+			out[ch][f] = fr[ch]*fr[ch] + fi[ch]*fi[ch]
 		}
-		for q := 1; q < p && c.flat == nil; q++ {
+	}
+}
+
+// frame filters and transforms the one frame whose window begins at
+// re[start] and im[start], leaving the channels in s.re and s.im. The newest
+// M samples of the window pair with taps[0], the oldest with taps[P-1].
+func (c *Channelizer) frame(s *fftScratch, re, im []float32, start int) {
+	m, p := c.M, c.P
+	accRe, accIm := s.accRe[:m], s.accIm[:m]
+	fr, fi := s.re[:m], s.im[:m]
+	if c.flat != nil {
+		polyphaseVec(accRe, accIm, c.flat, re[start:], im[start:], m, p)
+	} else {
+		off := start + (p-1)*m
+		xr, xi := re[off:off+m], im[off:off+m]
+		t := c.taps[0][:m]
+		for i := range accRe {
+			accRe[i] = t[i] * xr[i]
+			accIm[i] = t[i] * xi[i]
+		}
+		for q := 1; q < p; q++ {
 			off := start + (p-1-q)*m
-			xr, xi := c.re[off:off+m], c.im[off:off+m]
+			xr, xi := re[off:off+m], im[off:off+m]
 			t := c.taps[q][:m]
 			for i := range accRe {
 				accRe[i] += t[i] * xr[i]
 				accIm[i] += t[i] * xi[i]
 			}
 		}
-		for i, j := range bitrev {
-			fr[j] = accRe[i]
-			fi[j] = accIm[i]
-		}
-		if c.radix == nil {
-			c.fft(fr, fi)
-		} else {
-			c.fftMixed(fr, fi)
-		}
-		for ch := range fr {
-			out[ch][f] = fr[ch]*fr[ch] + fi[ch]*fi[ch]
-		}
+	}
+	for i, j := range c.bitrev[:m] {
+		fr[j] = accRe[i]
+		fi[j] = accIm[i]
+	}
+	if c.radix == nil {
+		c.fft(fr, fi)
+	} else {
+		c.fftMixed(fr, fi)
 	}
 }
 
@@ -467,6 +477,15 @@ func (c *Channelizer) run4(s *fftScratch, f int) {
 		start := (f + l) * c.Hop
 		polyphaseVec(s.rowRe[l*m:], s.rowIm[l*m:], c.flat, c.re[start:], c.im[start:], m, p)
 	}
+	c.lanes(s)
+	powerVec(s.vRe, s.vIm, s.rows, f, m)
+}
+
+// lanes transforms the four filtered frames in s.rowRe and s.rowIm side by
+// side, leaving the channels of all four, a frame to a lane, in s.vRe and
+// s.vIm.
+func (c *Channelizer) lanes(s *fftScratch) {
+	m := c.M
 	transposeVec(s.rowRe, s.vRe, c.permOff, m)
 	transposeVec(s.rowIm, s.vIm, c.permOff, m)
 	for i := range c.stages {
@@ -481,7 +500,6 @@ func (c *Channelizer) run4(s *fftScratch, f int) {
 			r3Vec(s.vRe, s.vIm, st.tw4, st.prev, blocks)
 		}
 	}
-	powerVec(s.vRe, s.vIm, s.rows, f, m)
 }
 
 // fft is an in-place radix-2 forward FFT on bit-reversed input.
